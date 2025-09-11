@@ -223,3 +223,109 @@
     (ok true)
   )
 )
+
+
+(define-map freelancer-reputation principal
+  {
+    total-escrows: uint,
+    completed-escrows: uint,
+    total-earnings: uint,
+    average-rating: uint,
+    total-ratings: uint,
+    on-time-completions: uint
+  }
+)
+
+(define-map escrow-ratings uint
+  {
+    rating: uint,
+    rated: bool,
+    completion-time: uint
+  }
+)
+
+(define-read-only (get-reputation (freelancer principal))
+  (default-to 
+    {total-escrows: u0, completed-escrows: u0, total-earnings: u0, 
+     average-rating: u0, total-ratings: u0, on-time-completions: u0}
+    (map-get? freelancer-reputation freelancer)
+  )
+)
+
+(define-read-only (get-reputation-score (freelancer principal))
+  (let
+    (
+      (rep (get-reputation freelancer))
+      (completion-rate (if (> (get total-escrows rep) u0) 
+                       (/ (* (get completed-escrows rep) u100) (get total-escrows rep)) u0))
+      (rating-score (get average-rating rep))
+      (on-time-rate (if (> (get completed-escrows rep) u0)
+                    (/ (* (get on-time-completions rep) u100) (get completed-escrows rep)) u0))
+    )
+    (/ (+ completion-rate rating-score on-time-rate) u3)
+  )
+)
+
+(define-public (update-freelancer-reputation (escrow-id uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
+      (freelancer (get freelancer escrow))
+      (current-rep (get-reputation freelancer))
+    )
+    (asserts! (is-eq (get status escrow) "completed") ERR_INVALID_STATUS)
+    
+    (map-set freelancer-reputation freelancer
+      {
+        total-escrows: (+ (get total-escrows current-rep) u1),
+        completed-escrows: (+ (get completed-escrows current-rep) u1),
+        total-earnings: (+ (get total-earnings current-rep) (get total-amount escrow)),
+        average-rating: (get average-rating current-rep),
+        total-ratings: (get total-ratings current-rep),
+        on-time-completions: (get on-time-completions current-rep)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (rate-freelancer (escrow-id uint) (rating uint))
+  (let
+    (
+      (escrow (unwrap! (map-get? escrows escrow-id) ERR_ESCROW_NOT_FOUND))
+      (freelancer (get freelancer escrow))
+      (current-rep (get-reputation freelancer))
+      (current-rating (default-to {rating: u0, rated: false, completion-time: u0} 
+                      (map-get? escrow-ratings escrow-id)))
+    )
+    (asserts! (is-eq tx-sender (get client escrow)) ERR_NOT_CLIENT)
+    (asserts! (is-eq (get status escrow) "completed") ERR_INVALID_STATUS)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_AMOUNT)
+    (asserts! (not (get rated current-rating)) ERR_MILESTONE_ALREADY_APPROVED)
+    
+    (let
+      (
+        (new-total-ratings (+ (get total-ratings current-rep) u1))
+        (new-rating-sum (+ (* (get average-rating current-rep) (get total-ratings current-rep)) rating))
+        (new-average (if (> new-total-ratings u0) (/ new-rating-sum new-total-ratings) u0))
+      )
+      (map-set freelancer-reputation freelancer
+        (merge current-rep 
+          {
+            average-rating: new-average,
+            total-ratings: new-total-ratings
+          }
+        )
+      )
+      
+      (map-set escrow-ratings escrow-id
+        {
+          rating: rating,
+          rated: true,
+          completion-time: stacks-block-height
+        }
+      )
+      (ok true)
+    )
+  )
+)
