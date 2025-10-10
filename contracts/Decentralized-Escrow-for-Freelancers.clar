@@ -11,6 +11,11 @@
 (define-constant ERR_NOT_FREELANCER (err u109))
 (define-constant ERR_INVALID_STATUS (err u110))
 
+(define-constant ERR_EXTENSION_NOT_FOUND (err u201))
+(define-constant ERR_INVALID_EXTENSION (err u202))
+(define-constant ERR_ALREADY_PROCESSED (err u203))
+
+
 (define-data-var next-escrow-id uint u1)
 
 (define-map escrows uint
@@ -327,5 +332,127 @@
       )
       (ok true)
     )
+  )
+)
+
+(define-map extension-requests 
+  {escrow-id: uint, milestone-id: uint, request-id: uint}
+  {
+    requester: principal,
+    extension-blocks: uint,
+    penalty-amount: uint,
+    reason: (string-ascii 200),
+    status: (string-ascii 20),
+    created-at: uint,
+    processed-at: uint
+  }
+)
+
+(define-map extension-counters 
+  {escrow-id: uint, milestone-id: uint} 
+  uint
+)
+
+(define-map milestone-extensions
+  {escrow-id: uint, milestone-id: uint}
+  {
+    total-extensions: uint,
+    total-extension-blocks: uint,
+    total-penalties-paid: uint,
+    original-deadline: uint,
+    current-deadline: uint
+  }
+)
+
+(define-read-only (get-extension-request (escrow-id uint) (milestone-id uint) (request-id uint))
+  (map-get? extension-requests {escrow-id: escrow-id, milestone-id: milestone-id, request-id: request-id})
+)
+
+(define-read-only (get-milestone-extension-data (escrow-id uint) (milestone-id uint))
+  (map-get? milestone-extensions {escrow-id: escrow-id, milestone-id: milestone-id})
+)
+
+(define-read-only (get-next-request-id (escrow-id uint) (milestone-id uint))
+  (default-to u0 (map-get? extension-counters {escrow-id: escrow-id, milestone-id: milestone-id}))
+)
+
+(define-public (request-extension (escrow-id uint) (milestone-id uint) (extension-blocks uint) (penalty-amount uint) (reason (string-ascii 200)))
+  (let
+    (
+      (request-id (get-next-request-id escrow-id milestone-id))
+    )
+    (asserts! (> extension-blocks u0) ERR_INVALID_EXTENSION)
+    
+    (map-set extension-requests 
+      {escrow-id: escrow-id, milestone-id: milestone-id, request-id: request-id}
+      {
+        requester: tx-sender,
+        extension-blocks: extension-blocks,
+        penalty-amount: penalty-amount,
+        reason: reason,
+        status: "pending",
+        created-at: stacks-block-height,
+        processed-at: u0
+      }
+    )
+    
+    (map-set extension-counters 
+      {escrow-id: escrow-id, milestone-id: milestone-id} 
+      (+ request-id u1)
+    )
+    
+    (ok request-id)
+  )
+)
+
+(define-public (approve-extension (escrow-id uint) (milestone-id uint) (request-id uint))
+  (let
+    (
+      (request (unwrap! (get-extension-request escrow-id milestone-id request-id) ERR_EXTENSION_NOT_FOUND))
+      (current-extension (default-to 
+        {total-extensions: u0, total-extension-blocks: u0, total-penalties-paid: u0, 
+         original-deadline: stacks-block-height, current-deadline: stacks-block-height}
+        (get-milestone-extension-data escrow-id milestone-id)))
+    )
+    (asserts! (is-eq (get status request) "pending") ERR_ALREADY_PROCESSED)
+    
+    (if (> (get penalty-amount request) u0)
+      (try! (stx-transfer? (get penalty-amount request) (get requester request) tx-sender))
+      true
+    )
+    
+    (map-set extension-requests 
+      {escrow-id: escrow-id, milestone-id: milestone-id, request-id: request-id}
+      (merge request {status: "approved", processed-at: stacks-block-height})
+    )
+    
+    (map-set milestone-extensions
+      {escrow-id: escrow-id, milestone-id: milestone-id}
+      {
+        total-extensions: (+ (get total-extensions current-extension) u1),
+        total-extension-blocks: (+ (get total-extension-blocks current-extension) (get extension-blocks request)),
+        total-penalties-paid: (+ (get total-penalties-paid current-extension) (get penalty-amount request)),
+        original-deadline: (get original-deadline current-extension),
+        current-deadline: (+ (get current-deadline current-extension) (get extension-blocks request))
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (reject-extension (escrow-id uint) (milestone-id uint) (request-id uint))
+  (let
+    (
+      (request (unwrap! (get-extension-request escrow-id milestone-id request-id) ERR_EXTENSION_NOT_FOUND))
+    )
+    (asserts! (is-eq (get status request) "pending") ERR_ALREADY_PROCESSED)
+    
+    (map-set extension-requests 
+      {escrow-id: escrow-id, milestone-id: milestone-id, request-id: request-id}
+      (merge request {status: "rejected", processed-at: stacks-block-height})
+    )
+    
+    (ok true)
   )
 )
