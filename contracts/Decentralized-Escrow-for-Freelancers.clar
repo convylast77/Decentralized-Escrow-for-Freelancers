@@ -15,6 +15,13 @@
 (define-constant ERR_INVALID_EXTENSION (err u202))
 (define-constant ERR_ALREADY_PROCESSED (err u203))
 
+(define-constant ERR_NOT_INSURED (err u301))
+(define-constant ERR_CLAIM_EXISTS (err u302))
+(define-constant ERR_INSUFFICIENT_POOL (err u303))
+(define-constant ERR_INVALID_CLAIM (err u304))
+
+(define-data-var insurance-pool-balance uint u0)
+(define-data-var total-claims-paid uint u0)
 
 (define-data-var next-escrow-id uint u1)
 
@@ -453,6 +460,78 @@
       (merge request {status: "rejected", processed-at: stacks-block-height})
     )
     
+    (ok true)
+  )
+)
+
+(define-map insurance-members principal
+  {
+    enrolled: bool,
+    total-contributed: uint,
+    claims-filed: uint,
+    last-contribution: uint
+  }
+)
+
+(define-map insurance-claims uint
+  {
+    freelancer: principal,
+    escrow-id: uint,
+    claim-amount: uint,
+    status: (string-ascii 20),
+    filed-at: uint,
+    resolved-at: uint
+  }
+)
+
+(define-data-var next-claim-id uint u1)
+
+(define-read-only (get-pool-balance)
+  (var-get insurance-pool-balance)
+)
+
+(define-read-only (get-insurance-status (freelancer principal))
+  (default-to {enrolled: false, total-contributed: u0, claims-filed: u0, last-contribution: u0}
+    (map-get? insurance-members freelancer))
+)
+
+(define-public (enroll-insurance)
+  (begin
+    (map-set insurance-members tx-sender
+      {enrolled: true, total-contributed: u0, claims-filed: u0, last-contribution: u0})
+    (ok true)
+  )
+)
+
+(define-public (contribute-to-pool (amount uint))
+  (let ((member-status (get-insurance-status tx-sender)))
+    (asserts! (get enrolled member-status) ERR_NOT_INSURED)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set insurance-pool-balance (+ (var-get insurance-pool-balance) amount))
+    (map-set insurance-members tx-sender
+      (merge member-status {total-contributed: (+ (get total-contributed member-status) amount), last-contribution: stacks-block-height}))
+    (ok true)
+  )
+)
+
+(define-public (file-insurance-claim (escrow-id uint) (claim-amount uint))
+  (let ((claim-id (var-get next-claim-id)) (member-status (get-insurance-status tx-sender)))
+    (asserts! (get enrolled member-status) ERR_NOT_INSURED)
+    (map-set insurance-claims claim-id
+      {freelancer: tx-sender, escrow-id: escrow-id, claim-amount: claim-amount, status: "pending", filed-at: stacks-block-height, resolved-at: u0})
+    (var-set next-claim-id (+ claim-id u1))
+    (ok claim-id)
+  )
+)
+
+(define-public (approve-insurance-claim (claim-id uint))
+  (let ((claim (unwrap! (map-get? insurance-claims claim-id) ERR_INVALID_CLAIM)))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (<= (get claim-amount claim) (var-get insurance-pool-balance)) ERR_INSUFFICIENT_POOL)
+    (try! (as-contract (stx-transfer? (get claim-amount claim) tx-sender (get freelancer claim))))
+    (var-set insurance-pool-balance (- (var-get insurance-pool-balance) (get claim-amount claim)))
+    (var-set total-claims-paid (+ (var-get total-claims-paid) (get claim-amount claim)))
+    (map-set insurance-claims claim-id (merge claim {status: "approved", resolved-at: stacks-block-height}))
     (ok true)
   )
 )
